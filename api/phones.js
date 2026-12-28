@@ -2,12 +2,13 @@ const { google } = require('googleapis');
 const { OAuth2Client } = require('google-auth-library');
 
 const SHOPS = ['Moe_1', 'Moe_2', 'Moe_3'];
+const SHOP_LABELS = { Moe_1: 'Moe 1', Moe_2: 'Moe 2', Moe_3: 'Moe 3' };
 const TAB_NAME = 'Phone_Inventory';
 const HEADERS = [
-  'Item_ID', 'Shop', 'Category', 'Barcode', 'Item_Name',
-  'Sell_Price', 'Base_Price_MMK', 'Market_Price', 'Buy_Price',
-  'Condition_Error', 'Status', 'Created_At', 'Created_By',
-  'Sold_At', 'Sold_By', 'Sold_Price'
+  'Phone_ID', 'Shop', 'Category', 'Barcode', 'Item_Name',
+  'Price_Display', 'Price_Num', 'Cost_Code', 'Market_Price',
+  'Condition_Error', 'Status', 'Created_By', 'Created_At',
+  'Sold_By', 'Sold_At', 'Sold_Note'
 ];
 
 function getSheetsClient() {
@@ -43,9 +44,9 @@ function nowMMT() {
   return new Date(Date.now() + 6.5 * 3600 * 1000).toISOString().replace('T', ' ').slice(0, 19);
 }
 
-function parseBasePrice(priceStr) {
-  const clean = String(priceStr || '').replace(/,/g, '').trim();
-  const m = clean.match(/^(\d+)/);
+function extractBasePrice(priceStr) {
+  const s = String(priceStr || '').replace(/,/g, '').trim();
+  const m = s.match(/^(\d+)/);
   return m ? Number(m[1]) : 0;
 }
 
@@ -69,83 +70,71 @@ async function ensurePhoneSheet(sheets, spreadsheetId) {
 function mapRows(raw) {
   return (raw || []).map((r, i) => ({
     rowIdx: i + 2,
-    itemId: String(r[0] || '').trim(),
-    shop: String(r[1] || '').trim(),
+    phoneId: String(r[0] || '').trim(),
+    shop: String(r[1] || 'Moe_1').trim(),
     category: String(r[2] || 'Second Hand').trim(),
     barcode: String(r[3] || '').trim(),
     itemName: String(r[4] || '').trim(),
-    sellPrice: String(r[5] || '').trim(),
-    basePrice: Number(String(r[6] || '').replace(/,/g, '')) || parseBasePrice(r[5]),
-    marketPrice: String(r[7] || '').trim(),
-    buyPrice: String(r[8] || '').trim(),
-    condition: String(r[9] || '').trim(),
-    status: String(r[10] || 'Available').trim(),
-    createdAt: String(r[11] || '').trim(),
-    createdBy: String(r[12] || '').trim(),
-    soldAt: String(r[13] || '').trim(),
-    soldBy: String(r[14] || '').trim(),
-    soldPrice: String(r[15] || '').trim()
-  })).filter(x => x.itemId && x.itemName);
+    priceDisplay: String(r[5] || '').trim(),
+    priceNum: Number(String(r[6] || '').replace(/,/g, '')) || extractBasePrice(r[5]),
+    costCode: String(r[7] || '').trim(),         // Col H: Cost_Code (Owner Only)
+    marketPrice: String(r[8] || '').trim(),      // Col I: Market_Price
+    conditionError: String(r[9] || '').trim(),   // Col J: Condition_Error
+    status: String(r[10] || 'Available').trim(), // Col K: Status
+    createdBy: String(r[11] || '').trim(),       // Col L: Created_By
+    createdAt: String(r[12] || '').trim(),       // Col M: Created_At
+    soldBy: String(r[13] || '').trim(),          // Col N: Sold_By
+    soldAt: String(r[14] || '').trim(),          // Col O: Sold_At
+    soldNote: String(r[15] || '').trim()         // Col P: Sold_Note
+  })).filter(p => p.phoneId && p.itemName);
 }
 
-function sanitizeForRole(items, isOwner) {
-  return items.map(it => {
-    const out = {
-      itemId: it.itemId,
-      shop: it.shop,
-      category: it.category,
-      barcode: it.barcode,
-      itemName: it.itemName,
-      sellPrice: it.sellPrice,
-      basePrice: it.basePrice,
-      marketPrice: it.marketPrice,
-      condition: it.condition,
-      status: it.status,
-      createdAt: it.createdAt,
-      createdBy: it.createdBy,
-      soldAt: it.soldAt,
-      soldBy: it.soldBy,
-      soldPrice: it.soldPrice
-    };
-    if (isOwner) out.buyPrice = it.buyPrice;
-    return out;
-  });
-}
-
-function buildStats(items, isOwner) {
-  const byShop = {
-    Moe_1: { available: 0, sold: 0, brandNew: 0, secondHand: 0 },
-    Moe_2: { available: 0, sold: 0, brandNew: 0, secondHand: 0 },
-    Moe_3: { available: 0, sold: 0, brandNew: 0, secondHand: 0 }
+function serializePhone(p, isOwner) {
+  const out = {
+    phoneId: p.phoneId,
+    shop: p.shop,
+    shopLabel: SHOP_LABELS[p.shop] || p.shop,
+    category: p.category,
+    barcode: p.barcode,
+    itemName: p.itemName,
+    priceDisplay: p.priceDisplay,
+    priceNum: p.priceNum,
+    marketPrice: p.marketPrice,
+    conditionError: p.conditionError,
+    status: p.status,
+    createdBy: p.createdBy,
+    createdAt: p.createdAt,
+    soldBy: p.soldBy,
+    soldAt: p.soldAt,
+    soldNote: p.soldNote
   };
-  let totalAvailable = 0;
-  let totalSold = 0;
-  let totalAvailValue = 0;
-  let totalSoldValue = 0;
+  if (isOwner) out.costCode = p.costCode;
+  return out;
+}
 
-  items.forEach(it => {
-    const bucket = byShop[it.shop];
-    if (it.status === 'Sold Out') {
-      totalSold++;
-      if (bucket) bucket.sold++;
-      totalSoldValue += parseBasePrice(it.soldPrice || it.sellPrice);
+function buildSummary(phones, isOwner) {
+  const summary = {
+    availableTotal: 0,
+    soldOutTotal: 0,
+    brandNewAvail: 0,
+    secondHandAvail: 0,
+    byShopAvail: { Moe_1: 0, Moe_2: 0, Moe_3: 0 },
+    byShopSold: { Moe_1: 0, Moe_2: 0, Moe_3: 0 },
+    availStockValue: 0
+  };
+  phones.forEach(p => {
+    if (p.status === 'Sold Out') {
+      summary.soldOutTotal += 1;
+      if (summary.byShopSold[p.shop] !== undefined) summary.byShopSold[p.shop] += 1;
     } else {
-      totalAvailable++;
-      if (bucket) {
-        bucket.available++;
-        if (it.category === 'Brand New') bucket.brandNew++;
-        else bucket.secondHand++;
-      }
-      totalAvailValue += it.basePrice || 0;
+      summary.availableTotal += 1;
+      if (isOwner) summary.availStockValue += (p.priceNum || 0);
+      if (p.category === 'Brand New') summary.brandNewAvail += 1;
+      else summary.secondHandAvail += 1;
+      if (summary.byShopAvail[p.shop] !== undefined) summary.byShopAvail[p.shop] += 1;
     }
   });
-
-  const stats = { totalAvailable, totalSold, byShop };
-  if (isOwner) {
-    stats.totalAvailValue = totalAvailValue;
-    stats.totalSoldValue = totalSoldValue;
-  }
-  return stats;
+  return summary;
 }
 
 module.exports = async function handler(req, res) {
@@ -168,9 +157,7 @@ module.exports = async function handler(req, res) {
     });
 
     const [uRaw, pRaw] = batch.data.valueRanges.map(v => v.values || []);
-
-    const users = uRaw.map((r, i) => ({
-      rowIdx: i + 2,
+    const users = uRaw.map(r => ({
       email: (r[0] || '').toLowerCase().trim(),
       name: r[1] || '',
       role: r[2] || 'Staff',
@@ -182,7 +169,6 @@ module.exports = async function handler(req, res) {
     if (!currentUser && envOwner && googleUser.email === envOwner) {
       currentUser = { email: envOwner, name: googleUser.name, role: 'Owner', shop: 'All', active: 'Allow' };
     }
-
     if (!currentUser || currentUser.active !== 'Allow') {
       return res.status(403).json({
         error: 'ACCESS_DENIED',
@@ -192,170 +178,192 @@ module.exports = async function handler(req, res) {
     }
 
     const isOwner = currentUser.role === 'Owner';
-    const items = mapRows(pRaw);
+    const canModifyShop = (shop) => isOwner || currentUser.shop === 'All' || currentUser.shop === shop;
+    const safeUser = {
+      email: currentUser.email,
+      name: googleUser.name,
+      picture: googleUser.picture,
+      role: currentUser.role,
+      shop: currentUser.shop
+    };
 
-    function canModifyShop(shop) {
-      return isOwner || currentUser.shop === 'All' || currentUser.shop === shop;
-    }
+    const phones = mapRows(pRaw);
 
-    // ===== 1. CREATE NEW PHONE =====
+    // ===== 1. CREATE PHONE =====
     if (action === 'create') {
-      const { shop, category, barcode = '', itemName, sellPrice, marketPrice = '', buyPrice = '', condition = '' } = payload;
-      if (!SHOPS.includes(shop)) return res.status(400).json({ error: 'ဆိုင်ခွဲ (Moe 1 / 2 / 3) မှန်ကန်စွာ ရွေးပါ။' });
+      const { shop, category, barcode = '', itemName, priceDisplay, costCode = '', marketPrice = '', conditionError = '' } = payload;
+      if (!SHOPS.includes(shop)) return res.status(400).json({ error: 'ဆိုင်ခွဲ (Moe 1 / 2 / 3) ရွေးချယ်ပါ။' });
       if (!canModifyShop(shop)) return res.status(403).json({ error: 'သင့်ဆိုင်ခွဲအတွက်သာ ဖုန်းအသစ်ထည့်ခွင့်ရှိပါသည်။' });
-      if (!itemName || !String(itemName).trim()) return res.status(400).json({ error: 'ဖုန်းအမည် (Item Name) ထည့်ပါ။' });
-      if (!sellPrice || !String(sellPrice).trim()) return res.status(400).json({ error: 'ရောင်းဈေး (Price) ထည့်ပါ။' });
+      if (!itemName || !String(itemName).trim()) return res.status(400).json({ error: 'ဖုန်းမော်ဒယ်အမည် ထည့်ပါ။' });
+      if (!priceDisplay || !String(priceDisplay).trim()) return res.status(400).json({ error: 'ရောင်းဈေး ထည့်ပါ။' });
 
-      const cleanCat = category === 'Brand New' ? 'Brand New' : 'Second Hand';
-      const cleanSell = String(sellPrice).trim();
-      const baseNum = parseBasePrice(cleanSell);
-      const itemId = 'PH-' + Date.now().toString(36).toUpperCase();
-      const ts = nowMMT();
+      let maxNum = 0;
+      phones.forEach(p => {
+        const m = p.phoneId.match(/^PH-(\d+)$/);
+        if (m) maxNum = Math.max(maxNum, Number(m[1]));
+      });
+      const phoneId = `PH-${String(maxNum + 1).padStart(4, '0')}`;
+      const priceNum = extractBasePrice(priceDisplay);
+      const now = nowMMT();
 
-      const row = [
-        itemId, shop, cleanCat, String(barcode).trim(), String(itemName).trim(),
-        cleanSell, baseNum, String(marketPrice).trim(), isOwner ? String(buyPrice).trim() : '',
-        String(condition).trim(), 'Available', ts, currentUser.email, '', '', ''
-      ];
+      const newPhone = {
+        phoneId,
+        shop,
+        category: category === 'Brand New' ? 'Brand New' : 'Second Hand',
+        barcode: String(barcode).trim().toUpperCase(),
+        itemName: String(itemName).trim(),
+        priceDisplay: String(priceDisplay).trim(),
+        priceNum,
+        costCode: isOwner ? String(costCode).trim() : '',
+        marketPrice: String(marketPrice).trim(),
+        conditionError: String(conditionError).trim(),
+        status: 'Available',
+        createdBy: currentUser.email,
+        createdAt: now,
+        soldBy: '',
+        soldAt: '',
+        soldNote: ''
+      };
 
       await sheets.spreadsheets.values.append({
         spreadsheetId,
         range: `${TAB_NAME}!A:P`,
         valueInputOption: 'RAW',
-        requestBody: { values: [row] }
+        requestBody: {
+          values: [[
+            newPhone.phoneId, newPhone.shop, newPhone.category, newPhone.barcode, newPhone.itemName,
+            newPhone.priceDisplay, newPhone.priceNum, newPhone.costCode, newPhone.marketPrice,
+            newPhone.conditionError, newPhone.status, newPhone.createdBy, newPhone.createdAt, '', '', ''
+          ]]
+        }
       });
-
-      items.push({
-        rowIdx: items.length + 2,
-        itemId, shop, category: cleanCat, barcode: row[3], itemName: row[4],
-        sellPrice: cleanSell, basePrice: baseNum, marketPrice: row[7], buyPrice: row[8],
-        condition: row[9], status: 'Available', createdAt: ts, createdBy: currentUser.email,
-        soldAt: '', soldBy: '', soldPrice: ''
-      });
+      phones.push(newPhone);
 
       return res.status(200).json({
         ok: true,
-        message: `${row[4]} ကို ${shop.replace('_', ' ')} စာရင်းထဲ ထည့်သွင်းပြီးပါပြီ!`,
-        user: { email: currentUser.email, name: googleUser.name, role: currentUser.role, shop: currentUser.shop },
-        stats: buildStats(items, isOwner),
-        items: sanitizeForRole([...items].reverse(), isOwner)
+        message: `${newPhone.itemName} (${SHOP_LABELS[shop]}) ကို စာရင်းထည့်ပြီးပါပြီ!`,
+        user: safeUser,
+        summary: buildSummary(phones, isOwner),
+        phones: phones.map(p => serializePhone(p, isOwner))
       });
     }
 
-    // ===== 2. MARK SOLD OUT =====
-    if (action === 'mark_sold') {
-      const { itemId, soldPrice = '' } = payload;
-      const target = items.find(x => x.itemId === itemId);
-      if (!target) return res.status(404).json({ error: 'ဖုန်းစာရင်း ရှာမတွေ့ပါ။' });
-      if (!canModifyShop(target.shop)) return res.status(403).json({ error: 'သင့်ဆိုင်ခွဲဖုန်းကိုသာ Sold Out လုပ်ခွင့်ရှိပါသည်။' });
-
-      const ts = nowMMT();
-      const finalSoldPrice = String(soldPrice || target.sellPrice).trim();
-
-      await sheets.spreadsheets.values.update({
-        spreadsheetId,
-        range: `${TAB_NAME}!K${target.rowIdx}:P${target.rowIdx}`,
-        valueInputOption: 'RAW',
-        requestBody: { values: [['Sold Out', target.createdAt, target.createdBy, ts, currentUser.email, finalSoldPrice]] }
-      });
-
-      target.status = 'Sold Out';
-      target.soldAt = ts;
-      target.soldBy = currentUser.email;
-      target.soldPrice = finalSoldPrice;
-
-      return res.status(200).json({
-        ok: true,
-        message: `${target.itemName} ကို Sold Out အဖြစ် မှတ်သားပြီးပါပြီ!`,
-        stats: buildStats(items, isOwner),
-        items: sanitizeForRole([...items].reverse(), isOwner)
-      });
-    }
-
-    // ===== 3. RESTORE TO AVAILABLE =====
-    if (action === 'restore') {
-      const { itemId } = payload;
-      const target = items.find(x => x.itemId === itemId);
-      if (!target) return res.status(404).json({ error: 'ဖုန်းစာရင်း ရှာမတွေ့ပါ။' });
-      if (!canModifyShop(target.shop)) return res.status(403).json({ error: 'ပြန်လည်ပြင်ဆင်ခွင့် မရှိပါ။' });
-
-      await sheets.spreadsheets.values.update({
-        spreadsheetId,
-        range: `${TAB_NAME}!K${target.rowIdx}:P${target.rowIdx}`,
-        valueInputOption: 'RAW',
-        requestBody: { values: [['Available', target.createdAt, target.createdBy, '', '', '']] }
-      });
-
-      target.status = 'Available';
-      target.soldAt = '';
-      target.soldBy = '';
-      target.soldPrice = '';
-
-      return res.status(200).json({
-        ok: true,
-        message: `${target.itemName} ကို Available စာရင်းထဲ ပြန်ထည့်ပြီးပါပြီ!`,
-        stats: buildStats(items, isOwner),
-        items: sanitizeForRole([...items].reverse(), isOwner)
-      });
-    }
-
-    // ===== 4. UPDATE PHONE (OWNER OR ASSIGNED SHOP) =====
+    // ===== 2. UPDATE PHONE =====
     if (action === 'update') {
-      const { itemId, shop, category, barcode, itemName, sellPrice, marketPrice, buyPrice, condition } = payload;
-      const target = items.find(x => x.itemId === itemId);
+      const { phoneId, shop, category, barcode, itemName, priceDisplay, costCode, marketPrice, conditionError } = payload;
+      const target = phones.find(p => p.phoneId === phoneId);
       if (!target) return res.status(404).json({ error: 'ဖုန်းစာရင်း ရှာမတွေ့ပါ။' });
-      if (!isOwner && !canModifyShop(target.shop)) return res.status(403).json({ error: 'ပြင်ဆင်ခွင့် မရှိပါ။' });
+      if (!canModifyShop(target.shop) || (shop && !canModifyShop(shop))) {
+        return res.status(403).json({ error: 'ဤဆိုင်ခွဲ၏ ဖုန်းကို ပြင်ဆင်ခွင့်မရှိပါ။' });
+      }
 
-      const newShop = isOwner && SHOPS.includes(shop) ? shop : target.shop;
-      const newCat = category === 'Brand New' ? 'Brand New' : 'Second Hand';
-      const newSell = String(sellPrice || target.sellPrice).trim();
-      const newBase = parseBasePrice(newSell);
-      const newBuy = isOwner ? String(buyPrice ?? target.buyPrice).trim() : target.buyPrice;
-
-      const updatedRow = [
-        target.itemId, newShop, newCat, String(barcode ?? target.barcode).trim(),
-        String(itemName || target.itemName).trim(), newSell, newBase,
-        String(marketPrice ?? target.marketPrice).trim(), newBuy,
-        String(condition ?? target.condition).trim()
-      ];
+      target.shop = SHOPS.includes(shop) ? shop : target.shop;
+      target.category = category === 'Brand New' ? 'Brand New' : 'Second Hand';
+      target.barcode = String(barcode ?? target.barcode).trim().toUpperCase();
+      target.itemName = String(itemName ?? target.itemName).trim();
+      target.priceDisplay = String(priceDisplay ?? target.priceDisplay).trim();
+      target.priceNum = extractBasePrice(target.priceDisplay);
+      if (isOwner && costCode !== undefined) target.costCode = String(costCode).trim();
+      target.marketPrice = String(marketPrice ?? target.marketPrice).trim();
+      target.conditionError = String(conditionError ?? target.conditionError).trim();
 
       await sheets.spreadsheets.values.update({
         spreadsheetId,
-        range: `${TAB_NAME}!A${target.rowIdx}:J${target.rowIdx}`,
+        range: `${TAB_NAME}!A${target.rowIdx}:P${target.rowIdx}`,
         valueInputOption: 'RAW',
-        requestBody: { values: [updatedRow] }
-      });
-
-      Object.assign(target, {
-        shop: newShop, category: newCat, barcode: updatedRow[3], itemName: updatedRow[4],
-        sellPrice: newSell, basePrice: newBase, marketPrice: updatedRow[7],
-        buyPrice: newBuy, condition: updatedRow[9]
+        requestBody: {
+          values: [[
+            target.phoneId, target.shop, target.category, target.barcode, target.itemName,
+            target.priceDisplay, target.priceNum, target.costCode, target.marketPrice,
+            target.conditionError, target.status, target.createdBy, target.createdAt,
+            target.soldBy, target.soldAt, target.soldNote
+          ]]
+        }
       });
 
       return res.status(200).json({
         ok: true,
         message: `${target.itemName} အချက်အလက် ပြင်ဆင်ပြီးပါပြီ!`,
-        stats: buildStats(items, isOwner),
-        items: sanitizeForRole([...items].reverse(), isOwner)
+        user: safeUser,
+        summary: buildSummary(phones, isOwner),
+        phones: phones.map(p => serializePhone(p, isOwner))
+      });
+    }
+
+    // ===== 3. MARK SOLD OUT =====
+    if (action === 'mark_sold') {
+      const { phoneId, soldNote = '' } = payload;
+      const target = phones.find(p => p.phoneId === phoneId);
+      if (!target) return res.status(404).json({ error: 'ဖုန်းစာရင်း ရှာမတွေ့ပါ။' });
+      if (!canModifyShop(target.shop)) {
+        return res.status(403).json({ error: 'သင့်ဆိုင်ခွဲ၏ ဖုန်းကိုသာ Sold Out လုပ်ခွင့်ရှိပါသည်။' });
+      }
+
+      target.status = 'Sold Out';
+      target.soldBy = currentUser.email;
+      target.soldAt = nowMMT();
+      target.soldNote = String(soldNote || '').trim().slice(0, 150);
+
+      await sheets.spreadsheets.values.update({
+        spreadsheetId,
+        range: `${TAB_NAME}!K${target.rowIdx}:P${target.rowIdx}`,
+        valueInputOption: 'RAW',
+        requestBody: {
+          values: [[target.status, target.createdBy, target.createdAt, target.soldBy, target.soldAt, target.soldNote]]
+        }
+      });
+
+      return res.status(200).json({
+        ok: true,
+        message: `${target.itemName} ကို Sold Out မှတ်သားပြီးပါပြီ!`,
+        user: safeUser,
+        summary: buildSummary(phones, isOwner),
+        phones: phones.map(p => serializePhone(p, isOwner))
+      });
+    }
+
+    // ===== 4. RESTORE TO AVAILABLE =====
+    if (action === 'restore') {
+      const { phoneId } = payload;
+      const target = phones.find(p => p.phoneId === phoneId);
+      if (!target) return res.status(404).json({ error: 'ဖုန်းစာရင်း ရှာမတွေ့ပါ။' });
+      if (!canModifyShop(target.shop)) {
+        return res.status(403).json({ error: 'ပြန်ဖွင့်ခွင့် မရှိပါ။' });
+      }
+
+      target.status = 'Available';
+      target.soldBy = '';
+      target.soldAt = '';
+      target.soldNote = '';
+
+      await sheets.spreadsheets.values.update({
+        spreadsheetId,
+        range: `${TAB_NAME}!K${target.rowIdx}:P${target.rowIdx}`,
+        valueInputOption: 'RAW',
+        requestBody: {
+          values: [[target.status, target.createdBy, target.createdAt, '', '', '']]
+        }
+      });
+
+      return res.status(200).json({
+        ok: true,
+        message: `${target.itemName} ကို ရနိုင်သောစာရင်း (Available) ထဲ ပြန်ထည့်ပြီးပါပြီ!`,
+        user: safeUser,
+        summary: buildSummary(phones, isOwner),
+        phones: phones.map(p => serializePhone(p, isOwner))
       });
     }
 
     // ===== 5. LIST ALL PHONES =====
     return res.status(200).json({
       ok: true,
-      user: {
-        email: currentUser.email,
-        name: googleUser.name,
-        picture: googleUser.picture,
-        role: currentUser.role,
-        shop: currentUser.shop
-      },
-      stats: buildStats(items, isOwner),
-      items: sanitizeForRole([...items].reverse(), isOwner)
+      user: safeUser,
+      summary: buildSummary(phones, isOwner),
+      phones: phones.map(p => serializePhone(p, isOwner))
     });
 
   } catch (err) {
-    console.error('Phones API Error:', err);
+    console.error('Phone API Error:', err);
     if (err.message === 'MISSING_TOKEN' || err.message === 'INVALID_TOKEN') {
       return res.status(401).json({ error: 'UNAUTHORIZED', message: 'Google Sign-In ပြန်လည်ဝင်ရောက်ပါ။' });
     }
