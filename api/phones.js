@@ -8,7 +8,7 @@ const HEADERS = [
   'Phone_ID', 'Shop', 'Category', 'Barcode', 'Item_Name',
   'Price_Display', 'Price_Num', 'Cost_Code', 'Market_Price',
   'Condition_Error', 'Status', 'Created_By', 'Created_At',
-  'Sold_By', 'Sold_At', 'Sold_Note'
+  'Sold_By', 'Sold_At', 'Sold_Note', 'Transfer_Log'
 ];
 
 function getSheetsClient() {
@@ -52,19 +52,34 @@ function extractBasePrice(priceStr) {
 
 async function ensurePhoneSheet(sheets, spreadsheetId) {
   const meta = await sheets.spreadsheets.get({ spreadsheetId });
-  const exists = meta.data.sheets.some(s => s.properties.title === TAB_NAME);
-  if (!exists) {
-    await sheets.spreadsheets.batchUpdate({
+  const sheetObj = meta.data.sheets.find(s => s.properties.title === TAB_NAME);
+  if (!sheetObj) {
+    const added = await sheets.spreadsheets.batchUpdate({
       spreadsheetId,
       requestBody: { requests: [{ addSheet: { properties: { title: TAB_NAME } } }] }
     });
     await sheets.spreadsheets.values.update({
       spreadsheetId,
-      range: `${TAB_NAME}!A1:P1`,
+      range: `${TAB_NAME}!A1:Q1`,
       valueInputOption: 'RAW',
       requestBody: { values: [HEADERS] }
     });
+    return added.data.replies[0].addSheet.properties.sheetId;
   }
+  // Ensure Column Q header exists for Transfer_Log
+  const hCheck = await sheets.spreadsheets.values.get({
+    spreadsheetId,
+    range: `${TAB_NAME}!Q1`
+  });
+  if (!hCheck.data.values || !hCheck.data.values[0] || !hCheck.data.values[0][0]) {
+    await sheets.spreadsheets.values.update({
+      spreadsheetId,
+      range: `${TAB_NAME}!Q1`,
+      valueInputOption: 'RAW',
+      requestBody: { values: [['Transfer_Log']] }
+    });
+  }
+  return sheetObj.properties.sheetId;
 }
 
 function mapRows(raw) {
@@ -85,7 +100,8 @@ function mapRows(raw) {
     createdAt: String(r[12] || '').trim(),       // Col M: Created_At
     soldBy: String(r[13] || '').trim(),          // Col N: Sold_By
     soldAt: String(r[14] || '').trim(),          // Col O: Sold_At
-    soldNote: String(r[15] || '').trim()         // Col P: Sold_Note
+    soldNote: String(r[15] || '').trim(),        // Col P: Sold_Note
+    transferLog: String(r[16] || '').trim()      // Col Q: Transfer_Log
   })).filter(p => p.phoneId && p.itemName);
 }
 
@@ -106,7 +122,8 @@ function serializePhone(p, isOwner) {
     createdAt: p.createdAt,
     soldBy: p.soldBy,
     soldAt: p.soldAt,
-    soldNote: p.soldNote
+    soldNote: p.soldNote,
+    transferLog: p.transferLog
   };
   if (isOwner) out.costCode = p.costCode;
   return out;
@@ -149,11 +166,11 @@ module.exports = async function handler(req, res) {
     const envOwner = (process.env.OWNER_EMAIL || '').toLowerCase().trim();
     const sheets = getSheetsClient();
 
-    await ensurePhoneSheet(sheets, spreadsheetId);
+    const phoneSheetId = await ensurePhoneSheet(sheets, spreadsheetId);
 
     const batch = await sheets.spreadsheets.values.batchGet({
       spreadsheetId,
-      ranges: ['Users!A2:F500', `${TAB_NAME}!A2:P5000`]
+      ranges: ['Users!A2:F500', `${TAB_NAME}!A2:Q5000`]
     });
 
     const [uRaw, pRaw] = batch.data.valueRanges.map(v => v.values || []);
@@ -222,18 +239,19 @@ module.exports = async function handler(req, res) {
         createdAt: now,
         soldBy: '',
         soldAt: '',
-        soldNote: ''
+        soldNote: '',
+        transferLog: ''
       };
 
       await sheets.spreadsheets.values.append({
         spreadsheetId,
-        range: `${TAB_NAME}!A:P`,
+        range: `${TAB_NAME}!A:Q`,
         valueInputOption: 'RAW',
         requestBody: {
           values: [[
             newPhone.phoneId, newPhone.shop, newPhone.category, newPhone.barcode, newPhone.itemName,
             newPhone.priceDisplay, newPhone.priceNum, newPhone.costCode, newPhone.marketPrice,
-            newPhone.conditionError, newPhone.status, newPhone.createdBy, newPhone.createdAt, '', '', ''
+            newPhone.conditionError, newPhone.status, newPhone.createdBy, newPhone.createdAt, '', '', '', ''
           ]]
         }
       });
@@ -269,14 +287,14 @@ module.exports = async function handler(req, res) {
 
       await sheets.spreadsheets.values.update({
         spreadsheetId,
-        range: `${TAB_NAME}!A${target.rowIdx}:P${target.rowIdx}`,
+        range: `${TAB_NAME}!A${target.rowIdx}:Q${target.rowIdx}`,
         valueInputOption: 'RAW',
         requestBody: {
           values: [[
             target.phoneId, target.shop, target.category, target.barcode, target.itemName,
             target.priceDisplay, target.priceNum, target.costCode, target.marketPrice,
             target.conditionError, target.status, target.createdBy, target.createdAt,
-            target.soldBy, target.soldAt, target.soldNote
+            target.soldBy, target.soldAt, target.soldNote, target.transferLog
           ]]
         }
       });
@@ -290,7 +308,92 @@ module.exports = async function handler(req, res) {
       });
     }
 
-    // ===== 3. MARK SOLD OUT =====
+    // ===== 3. TRANSFER SHOP (NEW) =====
+    if (action === 'transfer') {
+      const { phoneId, toShop, transferNote = '' } = payload;
+      const target = phones.find(p => p.phoneId === phoneId);
+      if (!target) return res.status(404).json({ error: 'ဖုန်းစာရင်း ရှာမတွေ့ပါ။' });
+      if (target.status === 'Sold Out') {
+        return res.status(400).json({ error: 'Sold Out ဖြစ်ပြီးသားဖုန်းကို Transfer လုပ်၍မရပါ။' });
+      }
+      if (!SHOPS.includes(toShop)) {
+        return res.status(400).json({ error: 'လွှဲပြောင်းမည့် ဆိုင်ခွဲ (Moe 1 / 2 / 3) ရွေးချယ်ပါ။' });
+      }
+      if (toShop === target.shop) {
+        return res.status(400).json({ error: 'လက်ရှိဆိုင်နှင့် တူနေပါသည်။ အခြားဆိုင်ခွဲ ရွေးပါ။' });
+      }
+      if (!canModifyShop(target.shop)) {
+        return res.status(403).json({ error: 'သင့်ဆိုင်ခွဲရှိ ဖုန်းကိုသာ Transfer လုပ်ခွင့်ရှိပါသည်။' });
+      }
+
+      const fromLabel = SHOP_LABELS[target.shop] || target.shop;
+      const toLabel = SHOP_LABELS[toShop] || toShop;
+      const cleanNote = String(transferNote || '').trim().slice(0, 100);
+      const stamp = nowMMT().slice(0, 16);
+      const entry = `${stamp}: ${fromLabel} → ${toLabel} (${currentUser.email})${cleanNote ? ' [' + cleanNote + ']' : ''}`;
+      const newLog = target.transferLog ? `${entry} | ${target.transferLog}`.slice(0, 500) : entry;
+
+      target.shop = toShop;
+      target.transferLog = newLog;
+
+      await sheets.spreadsheets.values.batchUpdate({
+        spreadsheetId,
+        requestBody: {
+          valueInputOption: 'RAW',
+          data: [
+            { range: `${TAB_NAME}!B${target.rowIdx}`, values: [[target.shop]] },
+            { range: `${TAB_NAME}!Q${target.rowIdx}`, values: [[target.transferLog]] }
+          ]
+        }
+      });
+
+      return res.status(200).json({
+        ok: true,
+        message: `${target.itemName} ကို ${fromLabel} မှ ${toLabel} သို့ Transfer လုပ်ပြီးပါပြီ!`,
+        user: safeUser,
+        summary: buildSummary(phones, isOwner),
+        phones: phones.map(p => serializePhone(p, isOwner))
+      });
+    }
+
+    // ===== 4. DELETE PHONE (NEW) =====
+    if (action === 'delete') {
+      const { phoneId } = payload;
+      const idx = phones.findIndex(p => p.phoneId === phoneId);
+      if (idx === -1) return res.status(404).json({ error: 'ဖုန်းစာရင်း ရှာမတွေ့ပါ။' });
+      const target = phones[idx];
+      if (!canModifyShop(target.shop)) {
+        return res.status(403).json({ error: 'သင့်ဆိုင်ခွဲရှိ ဖုန်းကိုသာ ဖျက်ခွင့်ရှိပါသည်။' });
+      }
+
+      await sheets.spreadsheets.batchUpdate({
+        spreadsheetId,
+        requestBody: {
+          requests: [{
+            deleteDimension: {
+              range: {
+                sheetId: phoneSheetId,
+                dimension: 'ROWS',
+                startIndex: target.rowIdx - 1,
+                endIndex: target.rowIdx
+              }
+            }
+          }]
+        }
+      });
+
+      phones.splice(idx, 1);
+
+      return res.status(200).json({
+        ok: true,
+        message: `${target.itemName} (${SHOP_LABELS[target.shop]}) ကို စာရင်းထဲမှ ဖျက်လိုက်ပါပြီ!`,
+        user: safeUser,
+        summary: buildSummary(phones, isOwner),
+        phones: phones.map(p => serializePhone(p, isOwner))
+      });
+    }
+
+    // ===== 5. MARK SOLD OUT =====
     if (action === 'mark_sold') {
       const { phoneId, soldNote = '' } = payload;
       const target = phones.find(p => p.phoneId === phoneId);
@@ -322,7 +425,7 @@ module.exports = async function handler(req, res) {
       });
     }
 
-    // ===== 4. RESTORE TO AVAILABLE =====
+    // ===== 6. RESTORE TO AVAILABLE =====
     if (action === 'restore') {
       const { phoneId } = payload;
       const target = phones.find(p => p.phoneId === phoneId);
@@ -354,7 +457,7 @@ module.exports = async function handler(req, res) {
       });
     }
 
-    // ===== 5. LIST ALL PHONES =====
+    // ===== 7. LIST ALL PHONES =====
     return res.status(200).json({
       ok: true,
       user: safeUser,
