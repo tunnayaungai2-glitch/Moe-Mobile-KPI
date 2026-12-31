@@ -56,6 +56,17 @@ function nowPartsMMT() {
   };
 }
 
+// Normalize dates strictly to YYYY-MM-DD so daily Opening/Closing carry-forward is always exact
+function normDate(v) {
+  if (!v) return '';
+  const s = String(v).trim();
+  let m = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+  if (m) return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
+  m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);
+  if (m) return `${m[3]}-${m[1].padStart(2, '0')}-${m[2].padStart(2, '0')}`;
+  return s;
+}
+
 function inferTxType(serviceType, explicitType) {
   if (explicitType === 'New' || explicitType === 'Renew') return explicitType;
   return String(serviceType || '').toLowerCase().includes('new') ? 'New' : 'Renew';
@@ -82,7 +93,6 @@ async function ensureSheets(sheets, spreadsheetId) {
     });
   }
 
-  // Ensure headers on both tabs (including N1:O1 migration on existing USSD_Records)
   const hCheck = await sheets.spreadsheets.values.batchGet({
     spreadsheetId,
     ranges: [`${REC_TAB}!A1:O1`, `${BILL_TAB}!A1:I1`]
@@ -109,14 +119,15 @@ async function ensureSheets(sheets, spreadsheetId) {
 
 function mapRecords(raw) {
   return (raw || []).map((r, i) => {
+    const dt = normDate(r[1]);
     const svc = String(r[6] || '').trim();
     const pmRaw = String(r[13] || '').trim();
     return {
       rowIdx: i + 2,
       recordId: String(r[0] || '').trim(),
-      date: String(r[1] || '').trim(),
+      date: dt,
       time: String(r[2] || '').trim(),
-      month: String(r[3] || '').trim(),
+      month: dt ? dt.slice(0, 7) : String(r[3] || '').trim(),
       shop: String(r[4] || 'Moe_1').trim(),
       customerPhone: String(r[5] || '').trim(),
       serviceType: svc,
@@ -133,20 +144,25 @@ function mapRecords(raw) {
 }
 
 function mapBills(raw) {
-  return (raw || []).map((r, i) => ({
-    rowIdx: i + 2,
-    billId: String(r[0] || '').trim(),
-    date: String(r[1] || '').trim(),
-    time: String(r[2] || '').trim(),
-    month: String(r[3] || '').trim(),
-    shop: String(r[4] || 'Moe_1').trim(),
-    type: String(r[5] || 'Topup').trim(),
-    amountMMK: Number(String(r[6] || '0').replace(/,/g, '')) || 0,
-    staffEmail: String(r[7] || '').trim(),
-    note: String(r[8] || '').trim()
-  })).filter(x => x.billId);
+  return (raw || []).map((r, i) => {
+    const dt = normDate(r[1]);
+    return {
+      rowIdx: i + 2,
+      billId: String(r[0] || '').trim(),
+      date: dt,
+      time: String(r[2] || '').trim(),
+      month: dt ? dt.slice(0, 7) : String(r[3] || '').trim(),
+      shop: String(r[4] || 'Moe_1').trim(),
+      type: String(r[5] || 'Topup').trim(),
+      amountMMK: Number(String(r[6] || '0').replace(/,/g, '')) || 0,
+      staffEmail: String(r[7] || '').trim(),
+      note: String(r[8] || '').trim()
+    };
+  }).filter(x => x.billId);
 }
 
+// Today's Closing Bill = Opening (all prior days net) + Today's Topup/Adjust - Today's Success Used
+// Therefore Tomorrow's Opening automatically equals Today's Closing!
 function buildDailyReport(records, bills, selectedDate, visibleShops) {
   const perShop = {};
   visibleShops.forEach(sh => {
@@ -177,10 +193,9 @@ function buildDailyReport(records, bills, selectedDate, visibleShops) {
     };
   });
 
-  // 1. Process Bill Ledger (Topups & Adjustments)
   bills.forEach(b => {
     const s = perShop[b.shop];
-    if (!s) return;
+    if (!s || !b.date) return;
     s.liveBillBalance += b.amountMMK;
     if (b.date < selectedDate) {
       s.openingBill += b.amountMMK;
@@ -189,10 +204,9 @@ function buildDailyReport(records, bills, selectedDate, visibleShops) {
     }
   });
 
-  // 2. Process Package Records
   records.forEach(r => {
     const s = perShop[r.shop];
-    if (!s) return;
+    if (!s || !r.date) return;
 
     if (r.status === 'Success') {
       s.liveBillBalance -= r.priceMMK;
@@ -236,7 +250,6 @@ function buildDailyReport(records, bills, selectedDate, visibleShops) {
     }
   });
 
-  // 3. Compute Closing Bill & Grand Totals
   const grand = {
     openingBill: 0, dateTopup: 0, dateBillUsed: 0, closingBill: 0, liveBillBalance: 0,
     newCount: 0, newMMK: 0, renewCount: 0, renewMMK: 0,
@@ -297,7 +310,8 @@ module.exports = async function handler(req, res) {
     const isOwner = role === 'Owner';
     const isManager = role === 'Manager';
     const canSeeAllShops = isOwner || isManager || currentUser.shop === 'All';
-    const canManageBill = isOwner || isManager;
+    const canManageBill = isOwner;             // STRICTLY OWNER ONLY!
+    const canExport = isOwner || isManager;    // Manager & Owner can export closing CSV
 
     const assignedShop = SHOPS.includes(currentUser.shop) ? currentUser.shop : 'Moe_1';
     const visibleShops = canSeeAllShops ? [...SHOPS] : [assignedShop];
@@ -310,6 +324,7 @@ module.exports = async function handler(req, res) {
       shop: canSeeAllShops ? 'All' : assignedShop,
       canSeeAllShops,
       canManageBill,
+      canExport,
       canDelete: isOwner
     };
 
@@ -343,8 +358,10 @@ module.exports = async function handler(req, res) {
       if (!cleanPhone || cleanPhone.length < 7) {
         return res.status(400).json({ error: 'ဖုန်းနံပါတ် မှန်ကန်စွာ ထည့်ပါ။' });
       }
+      if (!PAYMENTS.includes(paymentMethod)) {
+        return res.status(400).json({ error: 'Payment Type (Cash / KPay / Wave) ရွေးချယ်ပါ။' });
+      }
       const finalShop = (canSeeAllShops && SHOPS.includes(shop)) ? shop : assignedShop;
-      const finalPayment = PAYMENTS.includes(paymentMethod) ? paymentMethod : 'Cash';
       const finalTxType = inferTxType(serviceType, txType);
       const recordId = 'US-' + Date.now().toString(36).toUpperCase();
       const priceNum = Math.max(0, Math.round(Number(priceMMK) || 0));
@@ -363,7 +380,7 @@ module.exports = async function handler(req, res) {
         status: 'Dialed',
         staffEmail: currentUser.email,
         note: String(note || '').trim().slice(0, 150),
-        paymentMethod: finalPayment,
+        paymentMethod,
         txType: finalTxType
       };
 
@@ -415,24 +432,42 @@ module.exports = async function handler(req, res) {
       }));
     }
 
-    // ===== 3. BILL CARD TOP-UP / ADJUST (MANAGER & OWNER ONLY) =====
+    // ===== 3. BILL AMOUNT CONTROL (STRICTLY OWNER ONLY) =====
     if (action === 'topup_bill') {
       if (!canManageBill) {
-        return res.status(403).json({ error: 'Manager နှင့် Owner သာ ဘေလ်ကတ် ငွေဖြည့်/ပြင်ဆင်ခွင့် ရှိပါသည်။' });
+        return res.status(403).json({ error: 'Owner တစ်ဦးတည်းသာ ဘေလ်ပမာဏကို ထည့်သွင်း/ပြင်ဆင်ခွင့် ရှိပါသည်။' });
       }
       const { shop, type = 'Topup', amountMMK, note = '', billDate } = payload;
       if (!SHOPS.includes(shop)) return res.status(400).json({ error: 'ဆိုင်ခွဲ (Moe 1–4) ရွေးချယ်ပါ။' });
 
-      const cleanType = (type === 'Adjust' && isOwner) ? 'Adjust' : 'Topup';
-      const amt = Math.round(Number(amountMMK) || 0);
-      if (cleanType === 'Topup' && amt <= 0) {
-        return res.status(400).json({ error: 'ဖြည့်သွင်းမည့် ဘေလ်ပမာဏ မှန်ကန်စွာ ထည့်ပါ။' });
-      }
-      if (cleanType === 'Adjust' && amt === 0) {
-        return res.status(400).json({ error: 'ညှိနှိုင်းမည့် ပမာဏ (+ သို့ -) ထည့်ပါ။' });
+      const useDate = (billDate && /^\d{4}-\d{2}-\d{2}$/.test(billDate)) ? billDate : now.date;
+      const rawAmt = Math.round(Number(amountMMK));
+      if (!Number.isFinite(rawAmt)) return res.status(400).json({ error: 'ဘေလ်ပမာဏ မှန်ကန်စွာ ထည့်ပါ။' });
+
+      let finalType = 'Topup';
+      let finalDelta = rawAmt;
+      let finalNote = String(note || '').trim().slice(0, 150);
+
+      if (type === 'SetBalance') {
+        if (rawAmt < 0) return res.status(400).json({ error: 'လက်ကျန်ပမာဏသည် 0 ထက် မနည်းရပါ။' });
+        const curRep = buildDailyReport(records, bills, useDate, SHOPS);
+        const curClosing = curRep.perShop[shop].closingBill;
+        finalDelta = rawAmt - curClosing;
+        if (finalDelta === 0) {
+          return res.status(400).json({ error: `${SHOP_LABELS[shop]} ၏ လက်ကျန်သည် ${rawAmt.toLocaleString('en-US')} Ks ဖြစ်နေပြီးသားပါ။` });
+        }
+        finalType = 'SetBalance';
+        finalNote = finalNote
+          ? `${finalNote} (Set=${rawAmt.toLocaleString('en-US')})`
+          : `လက်ကျန် ${rawAmt.toLocaleString('en-US')} Ks သတ်မှတ်`;
+      } else if (type === 'Adjust') {
+        if (rawAmt === 0) return res.status(400).json({ error: 'ညှိနှိုင်းမည့် ပမာဏ (+ သို့ -) ထည့်ပါ။' });
+        finalType = 'Adjust';
+      } else {
+        if (rawAmt <= 0) return res.status(400).json({ error: 'ဖြည့်သွင်းမည့် ဘေလ်ပမာဏ မှန်ကန်စွာ ထည့်ပါ။' });
+        finalType = 'Topup';
       }
 
-      const useDate = (billDate && /^\d{4}-\d{2}-\d{2}$/.test(billDate)) ? billDate : now.date;
       const billId = 'BL-' + Date.now().toString(36).toUpperCase();
       const entry = {
         billId,
@@ -440,10 +475,10 @@ module.exports = async function handler(req, res) {
         time: now.time,
         month: useDate.slice(0, 7),
         shop,
-        type: cleanType,
-        amountMMK: amt,
+        type: finalType,
+        amountMMK: finalDelta,
         staffEmail: currentUser.email,
-        note: String(note || '').trim().slice(0, 150)
+        note: finalNote
       };
 
       await sheets.spreadsheets.values.append({
@@ -459,9 +494,10 @@ module.exports = async function handler(req, res) {
       });
 
       bills.push(entry);
-      return res.status(200).json(buildResponse({
-        message: `${SHOP_LABELS[shop]} ဘေလ်ကတ်သို့ ${amt.toLocaleString('en-US')} Ks (${cleanType}) ထည့်ပြီးပါပြီ!`
-      }));
+      const msg = finalType === 'SetBalance'
+        ? `${SHOP_LABELS[shop]} ဘေလ်လက်ကျန်ကို ${rawAmt.toLocaleString('en-US')} Ks သတ်မှတ်ပြီးပါပြီ!`
+        : `${SHOP_LABELS[shop]} ဘေလ်ကတ်သို့ ${finalDelta >= 0 ? '+' : ''}${finalDelta.toLocaleString('en-US')} Ks (${finalType}) ထည့်ပြီးပါပြီ!`;
+      return res.status(200).json(buildResponse({ message: msg }));
     }
 
     // ===== 4. DELETE RECORD (OWNER ONLY) =====
