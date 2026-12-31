@@ -3,11 +3,19 @@ const { OAuth2Client } = require('google-auth-library');
 
 const SHOPS = ['Moe_1', 'Moe_2', 'Moe_3', 'Moe_4'];
 const SHOP_LABELS = { Moe_1: 'Moe 1', Moe_2: 'Moe 2', Moe_3: 'Moe 3', Moe_4: 'Moe 4' };
-const TAB_NAME = 'USSD_Records';
-const HEADERS = [
+const PAYMENTS = ['Cash', 'KPay', 'Wave'];
+
+const REC_TAB = 'USSD_Records';
+const REC_HEADERS = [
   'Record_ID', 'Date', 'Time', 'Month', 'Shop',
   'Customer_Phone', 'Service_Type', 'Package_Name', 'Price_MMK',
-  'USSD_Code', 'Status', 'Staff_Email', 'Note'
+  'USSD_Code', 'Status', 'Staff_Email', 'Note', 'Payment_Method', 'Tx_Type'
+];
+
+const BILL_TAB = 'USSD_Bill_Ledger';
+const BILL_HEADERS = [
+  'Bill_ID', 'Date', 'Time', 'Month', 'Shop',
+  'Type', 'Amount_MMK', 'Staff_Email', 'Note'
 ];
 
 function getSheetsClient() {
@@ -48,71 +56,201 @@ function nowPartsMMT() {
   };
 }
 
-async function ensureUssdSheet(sheets, spreadsheetId) {
-  const meta = await sheets.spreadsheets.get({ spreadsheetId });
-  const sheetObj = meta.data.sheets.find(s => s.properties.title === TAB_NAME);
-  if (!sheetObj) {
-    const added = await sheets.spreadsheets.batchUpdate({
-      spreadsheetId,
-      requestBody: { requests: [{ addSheet: { properties: { title: TAB_NAME } } }] }
-    });
-    await sheets.spreadsheets.values.update({
-      spreadsheetId,
-      range: `${TAB_NAME}!A1:M1`,
-      valueInputOption: 'RAW',
-      requestBody: { values: [HEADERS] }
-    });
-    return added.data.replies[0].addSheet.properties.sheetId;
-  }
-  return sheetObj.properties.sheetId;
+function inferTxType(serviceType, explicitType) {
+  if (explicitType === 'New' || explicitType === 'Renew') return explicitType;
+  return String(serviceType || '').toLowerCase().includes('new') ? 'New' : 'Renew';
 }
 
-function mapRows(raw) {
+async function ensureSheets(sheets, spreadsheetId) {
+  const meta = await sheets.spreadsheets.get({ spreadsheetId });
+  const sheetMap = {};
+  meta.data.sheets.forEach(s => { sheetMap[s.properties.title] = s.properties.sheetId; });
+
+  const toAdd = [];
+  if (sheetMap[REC_TAB] === undefined) toAdd.push(REC_TAB);
+  if (sheetMap[BILL_TAB] === undefined) toAdd.push(BILL_TAB);
+
+  if (toAdd.length > 0) {
+    const added = await sheets.spreadsheets.batchUpdate({
+      spreadsheetId,
+      requestBody: {
+        requests: toAdd.map(title => ({ addSheet: { properties: { title } } }))
+      }
+    });
+    added.data.replies.forEach((rep, idx) => {
+      sheetMap[toAdd[idx]] = rep.addSheet.properties.sheetId;
+    });
+  }
+
+  // Ensure headers on both tabs (including N1:O1 migration on existing USSD_Records)
+  const hCheck = await sheets.spreadsheets.values.batchGet({
+    spreadsheetId,
+    ranges: [`${REC_TAB}!A1:O1`, `${BILL_TAB}!A1:I1`]
+  });
+  const recH = (hCheck.data.valueRanges[0].values && hCheck.data.valueRanges[0].values[0]) || [];
+  const billH = (hCheck.data.valueRanges[1].values && hCheck.data.valueRanges[1].values[0]) || [];
+
+  const updates = [];
+  if (recH.length < 15 || !recH[13] || !recH[14]) {
+    updates.push({ range: `${REC_TAB}!A1:O1`, values: [REC_HEADERS] });
+  }
+  if (billH.length === 0) {
+    updates.push({ range: `${BILL_TAB}!A1:I1`, values: [BILL_HEADERS] });
+  }
+  if (updates.length > 0) {
+    await sheets.spreadsheets.values.batchUpdate({
+      spreadsheetId,
+      requestBody: { valueInputOption: 'RAW', data: updates }
+    });
+  }
+
+  return { recordSheetId: sheetMap[REC_TAB], billSheetId: sheetMap[BILL_TAB] };
+}
+
+function mapRecords(raw) {
+  return (raw || []).map((r, i) => {
+    const svc = String(r[6] || '').trim();
+    const pmRaw = String(r[13] || '').trim();
+    return {
+      rowIdx: i + 2,
+      recordId: String(r[0] || '').trim(),
+      date: String(r[1] || '').trim(),
+      time: String(r[2] || '').trim(),
+      month: String(r[3] || '').trim(),
+      shop: String(r[4] || 'Moe_1').trim(),
+      customerPhone: String(r[5] || '').trim(),
+      serviceType: svc,
+      packageName: String(r[7] || '').trim(),
+      priceMMK: Number(String(r[8] || '0').replace(/,/g, '')) || 0,
+      ussdCode: String(r[9] || '').trim(),
+      status: String(r[10] || 'Dialed').trim(),
+      staffEmail: String(r[11] || '').trim(),
+      note: String(r[12] || '').trim(),
+      paymentMethod: PAYMENTS.includes(pmRaw) ? pmRaw : 'Cash',
+      txType: inferTxType(svc, String(r[14] || '').trim())
+    };
+  }).filter(x => x.recordId);
+}
+
+function mapBills(raw) {
   return (raw || []).map((r, i) => ({
     rowIdx: i + 2,
-    recordId: String(r[0] || '').trim(),
+    billId: String(r[0] || '').trim(),
     date: String(r[1] || '').trim(),
     time: String(r[2] || '').trim(),
     month: String(r[3] || '').trim(),
     shop: String(r[4] || 'Moe_1').trim(),
-    customerPhone: String(r[5] || '').trim(),
-    serviceType: String(r[6] || '').trim(),
-    packageName: String(r[7] || '').trim(),
-    priceMMK: Number(String(r[8] || '0').replace(/,/g, '')) || 0,
-    ussdCode: String(r[9] || '').trim(),
-    status: String(r[10] || 'Dialed').trim(),
-    staffEmail: String(r[11] || '').trim(),
-    note: String(r[12] || '').trim()
-  })).filter(x => x.recordId);
+    type: String(r[5] || 'Topup').trim(),
+    amountMMK: Number(String(r[6] || '0').replace(/,/g, '')) || 0,
+    staffEmail: String(r[7] || '').trim(),
+    note: String(r[8] || '').trim()
+  })).filter(x => x.billId);
 }
 
-function buildSummary(records, todayDate, currentMonth) {
-  const summary = {
-    todayCount: 0,
-    todayMMK: 0,
-    monthCount: 0,
-    monthMMK: 0,
-    successCount: 0,
-    byShopMonth: { Moe_1: 0, Moe_2: 0, Moe_3: 0, Moe_4: 0 },
-    byServiceMonth: {}
-  };
-
-  records.forEach(r => {
-    const isFailed = r.status === 'Failed';
-    if (r.date === todayDate && !isFailed) {
-      summary.todayCount += 1;
-      summary.todayMMK += r.priceMMK;
-    }
-    if (r.month === currentMonth && !isFailed) {
-      summary.monthCount += 1;
-      summary.monthMMK += r.priceMMK;
-      if (summary.byShopMonth[r.shop] !== undefined) summary.byShopMonth[r.shop] += r.priceMMK;
-      summary.byServiceMonth[r.serviceType] = (summary.byServiceMonth[r.serviceType] || 0) + 1;
-    }
-    if (r.status === 'Success') summary.successCount += 1;
+function buildDailyReport(records, bills, selectedDate, visibleShops) {
+  const perShop = {};
+  visibleShops.forEach(sh => {
+    perShop[sh] = {
+      shop: sh,
+      label: SHOP_LABELS[sh] || sh,
+      openingBill: 0,
+      dateTopup: 0,
+      dateBillUsed: 0,
+      closingBill: 0,
+      liveBillBalance: 0,
+      newCount: 0,
+      newMMK: 0,
+      renewCount: 0,
+      renewMMK: 0,
+      cashCount: 0,
+      cashMMK: 0,
+      kpayCount: 0,
+      kpayMMK: 0,
+      waveCount: 0,
+      waveMMK: 0,
+      successCount: 0,
+      successMMK: 0,
+      dialedCount: 0,
+      dialedMMK: 0,
+      failedCount: 0,
+      byService: { 'Flexi Renew': 0, 'Flexi New': 0, 'Broadband Renew': 0, 'Broadband New': 0 }
+    };
   });
 
-  return summary;
+  // 1. Process Bill Ledger (Topups & Adjustments)
+  bills.forEach(b => {
+    const s = perShop[b.shop];
+    if (!s) return;
+    s.liveBillBalance += b.amountMMK;
+    if (b.date < selectedDate) {
+      s.openingBill += b.amountMMK;
+    } else if (b.date === selectedDate) {
+      s.dateTopup += b.amountMMK;
+    }
+  });
+
+  // 2. Process Package Records
+  records.forEach(r => {
+    const s = perShop[r.shop];
+    if (!s) return;
+
+    if (r.status === 'Success') {
+      s.liveBillBalance -= r.priceMMK;
+      if (r.date < selectedDate) {
+        s.openingBill -= r.priceMMK;
+      } else if (r.date === selectedDate) {
+        s.dateBillUsed += r.priceMMK;
+        s.successCount += 1;
+        s.successMMK += r.priceMMK;
+
+        if (r.txType === 'New') {
+          s.newCount += 1;
+          s.newMMK += r.priceMMK;
+        } else {
+          s.renewCount += 1;
+          s.renewMMK += r.priceMMK;
+        }
+
+        if (r.paymentMethod === 'KPay') {
+          s.kpayCount += 1;
+          s.kpayMMK += r.priceMMK;
+        } else if (r.paymentMethod === 'Wave') {
+          s.waveCount += 1;
+          s.waveMMK += r.priceMMK;
+        } else {
+          s.cashCount += 1;
+          s.cashMMK += r.priceMMK;
+        }
+
+        if (s.byService[r.serviceType] !== undefined) {
+          s.byService[r.serviceType] += 1;
+        }
+      }
+    } else if (r.date === selectedDate) {
+      if (r.status === 'Dialed') {
+        s.dialedCount += 1;
+        s.dialedMMK += r.priceMMK;
+      } else if (r.status === 'Failed') {
+        s.failedCount += 1;
+      }
+    }
+  });
+
+  // 3. Compute Closing Bill & Grand Totals
+  const grand = {
+    openingBill: 0, dateTopup: 0, dateBillUsed: 0, closingBill: 0, liveBillBalance: 0,
+    newCount: 0, newMMK: 0, renewCount: 0, renewMMK: 0,
+    cashCount: 0, cashMMK: 0, kpayCount: 0, kpayMMK: 0, waveCount: 0, waveMMK: 0,
+    successCount: 0, successMMK: 0, dialedCount: 0, dialedMMK: 0, failedCount: 0
+  };
+
+  visibleShops.forEach(sh => {
+    const s = perShop[sh];
+    s.closingBill = s.openingBill + s.dateTopup - s.dateBillUsed;
+    Object.keys(grand).forEach(k => { grand[k] += s[k]; });
+  });
+
+  return { selectedDate, visibleShops, perShop, grand };
 }
 
 module.exports = async function handler(req, res) {
@@ -127,14 +265,14 @@ module.exports = async function handler(req, res) {
     const envOwner = (process.env.OWNER_EMAIL || '').toLowerCase().trim();
     const sheets = getSheetsClient();
 
-    const sheetId = await ensureUssdSheet(sheets, spreadsheetId);
+    const { recordSheetId, billSheetId } = await ensureSheets(sheets, spreadsheetId);
 
     const batch = await sheets.spreadsheets.values.batchGet({
       spreadsheetId,
-      ranges: ['Users!A2:F500', `${TAB_NAME}!A2:M5000`]
+      ranges: ['Users!A2:F500', `${REC_TAB}!A2:O5000`, `${BILL_TAB}!A2:I2000`]
     });
 
-    const [uRaw, rRaw] = batch.data.valueRanges.map(v => v.values || []);
+    const [uRaw, rRaw, bRaw] = batch.data.valueRanges.map(v => v.values || []);
     const users = uRaw.map(r => ({
       email: (r[0] || '').toLowerCase().trim(),
       name: r[1] || '',
@@ -155,32 +293,59 @@ module.exports = async function handler(req, res) {
       });
     }
 
-    const isOwner = currentUser.role === 'Owner';
-    const canSeeAll = isOwner || currentUser.shop === 'All';
+    const role = currentUser.role; // 'Owner' | 'Manager' | 'Staff'
+    const isOwner = role === 'Owner';
+    const isManager = role === 'Manager';
+    const canSeeAllShops = isOwner || isManager || currentUser.shop === 'All';
+    const canManageBill = isOwner || isManager;
+
+    const assignedShop = SHOPS.includes(currentUser.shop) ? currentUser.shop : 'Moe_1';
+    const visibleShops = canSeeAllShops ? [...SHOPS] : [assignedShop];
+
     const safeUser = {
       email: currentUser.email,
       name: googleUser.name,
       picture: googleUser.picture,
-      role: currentUser.role,
-      shop: currentUser.shop
+      role,
+      shop: canSeeAllShops ? 'All' : assignedShop,
+      canSeeAllShops,
+      canManageBill,
+      canDelete: isOwner
     };
 
-    let records = mapRows(rRaw);
+    const records = mapRecords(rRaw);
+    const bills = mapBills(bRaw);
     const now = nowPartsMMT();
+    const selectedDate = (payload.date && /^\d{4}-\d{2}-\d{2}$/.test(payload.date)) ? payload.date : now.date;
 
-    function filterVisible(list) {
-      const visible = canSeeAll ? list : list.filter(x => x.shop === currentUser.shop || x.staffEmail === currentUser.email);
-      return [...visible].reverse().slice(0, 200);
+    function buildResponse(extra = {}) {
+      const scopedRecords = canSeeAllShops ? records : records.filter(r => r.shop === assignedShop);
+      const scopedBills = canSeeAllShops ? bills : bills.filter(b => b.shop === assignedShop);
+      const dailyReport = buildDailyReport(scopedRecords, scopedBills, selectedDate, visibleShops);
+
+      return {
+        ok: true,
+        user: safeUser,
+        todayDate: now.date,
+        selectedDate,
+        currentMonth: now.month,
+        dailyReport,
+        records: [...scopedRecords].reverse().slice(0, 300),
+        billLedger: [...scopedBills].reverse().slice(0, 150),
+        ...extra
+      };
     }
 
-    // ===== 1. CREATE RECORD =====
+    // ===== 1. CREATE PACKAGE RECORD =====
     if (action === 'create') {
-      const { shop, customerPhone, serviceType, packageName, priceMMK, ussdCode, note = '' } = payload;
+      const { shop, customerPhone, serviceType, packageName, priceMMK, ussdCode, paymentMethod, txType, note = '' } = payload;
       const cleanPhone = String(customerPhone || '').replace(/[^\d+]/g, '').trim();
       if (!cleanPhone || cleanPhone.length < 7) {
         return res.status(400).json({ error: 'ဖုန်းနံပါတ် မှန်ကန်စွာ ထည့်ပါ။' });
       }
-      const finalShop = (canSeeAll && SHOPS.includes(shop)) ? shop : (SHOPS.includes(currentUser.shop) ? currentUser.shop : 'Moe_1');
+      const finalShop = (canSeeAllShops && SHOPS.includes(shop)) ? shop : assignedShop;
+      const finalPayment = PAYMENTS.includes(paymentMethod) ? paymentMethod : 'Cash';
+      const finalTxType = inferTxType(serviceType, txType);
       const recordId = 'US-' + Date.now().toString(36).toUpperCase();
       const priceNum = Math.max(0, Math.round(Number(priceMMK) || 0));
 
@@ -197,72 +362,109 @@ module.exports = async function handler(req, res) {
         ussdCode: String(ussdCode || '').trim(),
         status: 'Dialed',
         staffEmail: currentUser.email,
-        note: String(note || '').trim().slice(0, 150)
+        note: String(note || '').trim().slice(0, 150),
+        paymentMethod: finalPayment,
+        txType: finalTxType
       };
 
       await sheets.spreadsheets.values.append({
         spreadsheetId,
-        range: `${TAB_NAME}!A:M`,
+        range: `${REC_TAB}!A:O`,
         valueInputOption: 'RAW',
         requestBody: {
           values: [[
             rec.recordId, rec.date, rec.time, rec.month, rec.shop,
             rec.customerPhone, rec.serviceType, rec.packageName, rec.priceMMK,
-            rec.ussdCode, rec.status, rec.staffEmail, rec.note
+            rec.ussdCode, rec.status, rec.staffEmail, rec.note, rec.paymentMethod, rec.txType
           ]]
         }
       });
 
       records.push(rec);
-      const visible = filterVisible(records);
-
-      return res.status(200).json({
-        ok: true,
+      return res.status(200).json(buildResponse({
         record: rec,
-        message: `${rec.customerPhone} — ${rec.packageName} Record သိမ်းပြီးပါပြီ!`,
-        user: safeUser,
-        todayDate: now.date,
-        currentMonth: now.month,
-        summary: buildSummary(canSeeAll ? records : visible, now.date, now.month),
-        records: visible
-      });
+        message: `${SHOP_LABELS[finalShop]} • ${rec.customerPhone} (${rec.paymentMethod}) စာရင်းသွင်းပြီးပါပြီ!`
+      }));
     }
 
-    // ===== 2. UPDATE STATUS (Success / Failed / Dialed) =====
+    // ===== 2. UPDATE STATUS &/OR PAYMENT METHOD =====
     if (action === 'update_status') {
-      const { recordId, status, note } = payload;
+      const { recordId, status, paymentMethod, note } = payload;
       const target = records.find(r => r.recordId === recordId);
       if (!target) return res.status(404).json({ error: 'Record ရှာမတွေ့ပါ။' });
-      if (!canSeeAll && target.shop !== currentUser.shop && target.staffEmail !== currentUser.email) {
-        return res.status(403).json({ error: 'ပြင်ဆင်ခွင့် မရှိပါ။' });
+      if (!canSeeAllShops && target.shop !== assignedShop) {
+        return res.status(403).json({ error: 'သင့်ဆိုင်ခွဲ၏ Record ကိုသာ ပြင်ဆင်ခွင့်ရှိပါသည်။' });
       }
-      const allowed = ['Dialed', 'Success', 'Failed'];
-      const newStatus = allowed.includes(status) ? status : target.status;
-      const newNote = note !== undefined ? String(note).trim().slice(0, 150) : target.note;
 
-      target.status = newStatus;
-      target.note = newNote;
+      const allowedSt = ['Dialed', 'Success', 'Failed'];
+      if (status && allowedSt.includes(status)) target.status = status;
+      if (paymentMethod && PAYMENTS.includes(paymentMethod)) target.paymentMethod = paymentMethod;
+      if (note !== undefined) target.note = String(note).trim().slice(0, 150);
 
       await sheets.spreadsheets.values.update({
         spreadsheetId,
-        range: `${TAB_NAME}!K${target.rowIdx}:M${target.rowIdx}`,
+        range: `${REC_TAB}!K${target.rowIdx}:O${target.rowIdx}`,
         valueInputOption: 'RAW',
-        requestBody: { values: [[target.status, target.staffEmail, target.note]] }
+        requestBody: {
+          values: [[target.status, target.staffEmail, target.note, target.paymentMethod, target.txType]]
+        }
       });
 
-      const visible = filterVisible(records);
-      return res.status(200).json({
-        ok: true,
-        message: `Status ကို ${newStatus} ပြောင်းပြီးပါပြီ!`,
-        user: safeUser,
-        todayDate: now.date,
-        currentMonth: now.month,
-        summary: buildSummary(canSeeAll ? records : visible, now.date, now.month),
-        records: visible
-      });
+      return res.status(200).json(buildResponse({
+        message: `${target.customerPhone} ကို ${target.status} (${target.paymentMethod}) ပြောင်းပြီးပါပြီ!`
+      }));
     }
 
-    // ===== 3. DELETE RECORD (Owner Only) =====
+    // ===== 3. BILL CARD TOP-UP / ADJUST (MANAGER & OWNER ONLY) =====
+    if (action === 'topup_bill') {
+      if (!canManageBill) {
+        return res.status(403).json({ error: 'Manager နှင့် Owner သာ ဘေလ်ကတ် ငွေဖြည့်/ပြင်ဆင်ခွင့် ရှိပါသည်။' });
+      }
+      const { shop, type = 'Topup', amountMMK, note = '', billDate } = payload;
+      if (!SHOPS.includes(shop)) return res.status(400).json({ error: 'ဆိုင်ခွဲ (Moe 1–4) ရွေးချယ်ပါ။' });
+
+      const cleanType = (type === 'Adjust' && isOwner) ? 'Adjust' : 'Topup';
+      const amt = Math.round(Number(amountMMK) || 0);
+      if (cleanType === 'Topup' && amt <= 0) {
+        return res.status(400).json({ error: 'ဖြည့်သွင်းမည့် ဘေလ်ပမာဏ မှန်ကန်စွာ ထည့်ပါ။' });
+      }
+      if (cleanType === 'Adjust' && amt === 0) {
+        return res.status(400).json({ error: 'ညှိနှိုင်းမည့် ပမာဏ (+ သို့ -) ထည့်ပါ။' });
+      }
+
+      const useDate = (billDate && /^\d{4}-\d{2}-\d{2}$/.test(billDate)) ? billDate : now.date;
+      const billId = 'BL-' + Date.now().toString(36).toUpperCase();
+      const entry = {
+        billId,
+        date: useDate,
+        time: now.time,
+        month: useDate.slice(0, 7),
+        shop,
+        type: cleanType,
+        amountMMK: amt,
+        staffEmail: currentUser.email,
+        note: String(note || '').trim().slice(0, 150)
+      };
+
+      await sheets.spreadsheets.values.append({
+        spreadsheetId,
+        range: `${BILL_TAB}!A:I`,
+        valueInputOption: 'RAW',
+        requestBody: {
+          values: [[
+            entry.billId, entry.date, entry.time, entry.month, entry.shop,
+            entry.type, entry.amountMMK, entry.staffEmail, entry.note
+          ]]
+        }
+      });
+
+      bills.push(entry);
+      return res.status(200).json(buildResponse({
+        message: `${SHOP_LABELS[shop]} ဘေလ်ကတ်သို့ ${amt.toLocaleString('en-US')} Ks (${cleanType}) ထည့်ပြီးပါပြီ!`
+      }));
+    }
+
+    // ===== 4. DELETE RECORD (OWNER ONLY) =====
     if (action === 'delete') {
       if (!isOwner) return res.status(403).json({ error: 'Owner သာ မှတ်တမ်းဖျက်ခွင့်ရှိပါသည်။' });
       const { recordId } = payload;
@@ -275,40 +477,41 @@ module.exports = async function handler(req, res) {
         requestBody: {
           requests: [{
             deleteDimension: {
-              range: {
-                sheetId,
-                dimension: 'ROWS',
-                startIndex: target.rowIdx - 1,
-                endIndex: target.rowIdx
-              }
+              range: { sheetId: recordSheetId, dimension: 'ROWS', startIndex: target.rowIdx - 1, endIndex: target.rowIdx }
             }
           }]
         }
       });
 
       records.splice(idx, 1);
-      const visible = filterVisible(records);
-      return res.status(200).json({
-        ok: true,
-        message: 'Record ကို ဖျက်လိုက်ပါပြီ!',
-        user: safeUser,
-        todayDate: now.date,
-        currentMonth: now.month,
-        summary: buildSummary(records, now.date, now.month),
-        records: visible
-      });
+      return res.status(200).json(buildResponse({ message: 'Record ကို ဖျက်လိုက်ပါပြီ!' }));
     }
 
-    // ===== 4. LIST RECORDS =====
-    const visible = filterVisible(records);
-    return res.status(200).json({
-      ok: true,
-      user: safeUser,
-      todayDate: now.date,
-      currentMonth: now.month,
-      summary: buildSummary(canSeeAll ? records : visible, now.date, now.month),
-      records: visible
-    });
+    // ===== 5. DELETE BILL ENTRY (OWNER ONLY) =====
+    if (action === 'delete_bill') {
+      if (!isOwner) return res.status(403).json({ error: 'Owner သာ ဘေလ်မှတ်တမ်းဖျက်ခွင့်ရှိပါသည်။' });
+      const { billId } = payload;
+      const idx = bills.findIndex(b => b.billId === billId);
+      if (idx === -1) return res.status(404).json({ error: 'Bill entry ရှာမတွေ့ပါ။' });
+      const target = bills[idx];
+
+      await sheets.spreadsheets.batchUpdate({
+        spreadsheetId,
+        requestBody: {
+          requests: [{
+            deleteDimension: {
+              range: { sheetId: billSheetId, dimension: 'ROWS', startIndex: target.rowIdx - 1, endIndex: target.rowIdx }
+            }
+          }]
+        }
+      });
+
+      bills.splice(idx, 1);
+      return res.status(200).json(buildResponse({ message: 'ဘေလ်မှတ်တမ်း ဖျက်လိုက်ပါပြီ!' }));
+    }
+
+    // ===== 6. LIST & DAILY REPORT =====
+    return res.status(200).json(buildResponse());
 
   } catch (err) {
     console.error('USSD API Error:', err);
